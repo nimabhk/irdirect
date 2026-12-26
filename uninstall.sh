@@ -13,6 +13,7 @@ echo "=== Uninstalling irdirect ==="
 
 rm -f /usr/local/bin/irdirect
 rm -f /usr/local/bin/irdirect-chrome
+rm -f /usr/local/bin/irdirect-firefox
 rm -f /usr/local/libexec/irdirect-helper
 rm -f /etc/sudoers.d/irdirect
 rm -rf /usr/local/share/irdirect

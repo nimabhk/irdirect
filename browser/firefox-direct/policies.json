@@ -1,0 +1,19 @@
+{
+  "policies": {
+    "Proxy": {
+      "Mode": "manual",
+      "HTTPProxy": "127.0.0.1:58888",
+      "SSLProxy": "127.0.0.1:58888",
+      "SOCKSProxy": "127.0.0.1:58888",
+      "SOCKSVersion": 5,
+      "UseProxyForDNS": true,
+      "Passthrough": "localhost, 127.0.0.1, 192.168.99.0/24",
+      "Locked": true
+    },
+    "DNSOverHTTPS": {
+      "Enabled": false,
+      "Locked": true
+    },
+    "DisableAppUpdate": true
+  }
+}

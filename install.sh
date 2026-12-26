@@ -34,6 +34,13 @@ if [[ -f "$SCRIPT_DIR/bin/irdirect-chrome" ]]; then
     chmod 0755 /usr/local/bin/irdirect-chrome
 fi
 
+if [[ -f "$SCRIPT_DIR/bin/irdirect-firefox" ]]; then
+    echo "[*] Installing /usr/local/bin/irdirect-firefox..."
+    cp "$SCRIPT_DIR/bin/irdirect-firefox" /usr/local/bin/irdirect-firefox
+    chown root:wheel /usr/local/bin/irdirect-firefox
+    chmod 0755 /usr/local/bin/irdirect-firefox
+fi
+
 # 3. Install privileged helper
 echo "[*] Installing /usr/local/libexec/irdirect-helper..."
 cp "$SCRIPT_DIR/libexec/irdirect-helper" /usr/local/libexec/irdirect-helper
@@ -58,25 +65,48 @@ else
     exit 1
 fi
 
-# 5. Install share files
-echo "[*] Installing documentation and verification suite in /usr/local/share/irdirect/..."
-cp "$SCRIPT_DIR/share/irdirect/README.md" /usr/local/share/irdirect/README.md
-cp "$SCRIPT_DIR/share/irdirect/SKILL.md" /usr/local/share/irdirect/SKILL.md
+# 5. Install documentation, unified AI skill, and verification suite
+echo "[*] Installing documentation, skill, and verification suite in /usr/local/share/irdirect/..."
+cp "$SCRIPT_DIR/README.md" /usr/local/share/irdirect/README.md
+cp "$SCRIPT_DIR/skill/irdirect/SKILL.md" /usr/local/share/irdirect/SKILL.md
 cp "$SCRIPT_DIR/share/irdirect/verify_suite.sh" /usr/local/share/irdirect/verify_suite.sh
 chmod 0644 /usr/local/share/irdirect/README.md /usr/local/share/irdirect/SKILL.md
 chmod 0755 /usr/local/share/irdirect/verify_suite.sh
 
-# 6. Initialize scoped routing and DNS tables
-echo "[*] Running initial hardware route injection & PF DNS unlock..."
-WAN_IF=$(ipconfig getifaddr en1 >/dev/null 2>&1 && echo "en1" || echo "")
+# 6. Initialize scoped routing and PF DNS tables (auto-detect physical WAN, prefer en1)
+echo "[*] Running initial scoped route & PF DNS check..."
+WAN_IF=""
+GW=""
+CANDIDATES="en1"
+for dev in $(ifconfig -l 2>/dev/null || echo "en0"); do
+    if [[ "$dev" == en* && "$dev" != "en1" ]]; then
+        CANDIDATES="$CANDIDATES $dev"
+    fi
+done
+
+for dev in $CANDIDATES; do
+    IP="$(ipconfig getifaddr "$dev" 2>/dev/null || true)"
+    ROUTER="$(ipconfig getoption "$dev" router 2>/dev/null || true)"
+    if [[ -n "$IP" && -n "$ROUTER" && "$IP" != 192.168.99.* ]]; then
+        WAN_IF="$dev"
+        GW="$ROUTER"
+        break
+    fi
+done
+
 if [[ -n "$WAN_IF" ]]; then
-    GW=$(ipconfig getoption "$WAN_IF" router 2>/dev/null || echo "192.168.1.1")
     /usr/local/libexec/irdirect-helper ensure-route "$WAN_IF" "$GW"
-    DHCP_DNS=$(ipconfig getoption "$WAN_IF" domain_name_server 2>/dev/null || echo "")
+    DHCP_DNS="$(ipconfig getoption "$WAN_IF" domain_name_server 2>/dev/null || true)"
+    # shellcheck disable=SC2086
     /usr/local/libexec/irdirect-helper pf-allow-dns "$GW" $DHCP_DNS 217.218.127.127 217.218.155.155 || true
-    echo "[+] Hardware route for $WAN_IF via $GW initialized."
+    echo "[+] Scoped route for $WAN_IF via $GW initialized."
+else
+    echo "[!] No active physical WAN interface detected; skipped initial route check."
 fi
 
 echo ""
 echo "=== Installation Completed Successfully! ==="
-echo "You can now run 'irdirect --doctor' to verify system health."
+echo "Next steps:"
+echo "  1. Verify health       : irdirect --doctor"
+echo "  2. SwiftBar plugin     : see swiftbar/README.md (requires https://swiftbar.app)"
+echo "  3. AI agent skill sync : cp /usr/local/share/irdirect/SKILL.md ~/.ai-skills/irdirect/SKILL.md"

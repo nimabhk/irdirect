@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# irdirect-firefox — Launch Firefox Direct
+set -euo pipefail
+
+URL="${1:-}"
+
+if [[ -n "$URL" ]]; then
+    exec open -a "/Applications/Firefox Direct.app" "$URL"
+else
+    exec open -a "/Applications/Firefox Direct.app"
+fi
