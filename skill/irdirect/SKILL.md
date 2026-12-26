@@ -12,9 +12,9 @@ description: macOS kernel-scoped VPN bypass and direct Iranian ISP routing (`ird
 1. **Never disable or toggle VPNs or firewalls:** Do not ask the user to disconnect AmneziaVPN, AdGuard VPN, Little Snitch, or WireGuard to reach Iranian domestic services. Route only the needed command/app through `irdirect`.
 2. **Reverse Kill-Switch (Exit 99):** If the physical link is down or traffic would leak to the VPN, `irdirect` aborts immediately with Exit Code `99`. Never retry without `irdirect`; run `irdirect --doctor` instead.
 3. **IPv4 only:** Do not force IPv6 (`-6`) in wrapped commands.
-4. **Helper Sync & Route Safety (Post-Incident):**
-   - Always ensure `/usr/local/libexec/irdirect-helper` is synchronized with the latest repo (`sudo ./install.sh`). Legacy pre-`a9587ee` installs injected global `route add -host` entries that override VPN split routes and can trigger Little Snitch `No VPN` lockouts (especially when SwiftBar keeps `127.0.0.1:58888` running).
-   - Do **not** probe VPN-detection IPs (e.g. `1.1.1.1`, `128.0.0.1`) or run bulk multi-thousand-IP scans through unpatched helpers or while global host routes exist.
+4. **Helper Sync & Route Safety:**
+   - Always ensure `/usr/local/bin/irdirect` and `/usr/local/libexec/irdirect-helper` are synchronized with the latest repo (`sudo ./install.sh`). Legacy pre-`a9587ee` installs injected global `route add -host` entries that override VPN split routes and can trigger Little Snitch `No VPN` lockouts (especially when SwiftBar keeps `127.0.0.1:58888` running).
+   - Modern `bin/irdirect` caches `amnezia_active` (zero per-IP `sudo` overhead when Amnezia PF is inactive, safe for high-concurrency/bulk proxy checks), uses per-IP refcounting in `/tmp/irdirect-state/<pid>.state` (safe alongside the persistent SwiftBar listener), caps DNS cache with TTL (`300s` / `2048` entries), and hardens SOCKS5h framing and TCP half-close handling.
 
 ## Usage Modes
 

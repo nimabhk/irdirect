@@ -43,7 +43,7 @@ If you want a completely separate macOS Dock app icon whose proxy is policy-lock
    - `CFBundleIdentifier` → `org.mozilla.firefox.irdirect`
    - `CFBundleName` → `Firefox Direct`
    - `CFBundleDisplayName` → `Firefox Direct`
-   *(You can also swap `AppIcon.icns` / `firefox.icns` if you want a distinct icon.)*
+   - `CFBundleIconFile` → `AppIcon` and `CFBundleIconName` → `AppIcon` (if you replace `Contents/Resources/AppIcon.icns` with a custom icon so it is visually distinct from regular Firefox).
 3. **Install enterprise proxy policy:**
    ```bash
    mkdir -p "/Applications/Firefox Direct.app/Contents/Resources/distribution"
@@ -71,7 +71,13 @@ If you want a completely separate macOS Dock app icon whose proxy is policy-lock
 
 ## Google Chrome Comparison
 
-- **Recommended (Proxy-Only):** Run Chrome with a dedicated profile or proxy extension (e.g. ZeroOmega / SwitchyOmega) pointing to `127.0.0.1:58888` (provided by SwiftBar or `irdirect --listen -p 58888 --idle-timeout 0`).
+- **Recommended (Proxy-Only):** Run Chrome with a dedicated profile or proxy extension (e.g. ZeroOmega / SwitchyOmega) pointing to `127.0.0.1:58888` (provided by SwiftBar or `irdirect --listen -p 58888 --idle-timeout 0`), or launch it directly with:
+  ```bash
+  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+    --proxy-server="http://127.0.0.1:58888" \
+    --user-data-dir="$HOME/Library/Application Support/Google/Chrome-irdirect" \
+    --no-first-run "https://torob.com"
+  ```
 - **On-Demand Isolated Launcher (`irdirect-chrome`):** Launches an ephemeral `irdirect` proxy on a random local port and opens a dedicated Chrome profile (`~/Library/Application Support/Google/Chrome-irdirect`) without affecting your normal Chrome windows:
   ```bash
   irdirect-chrome https://torob.com

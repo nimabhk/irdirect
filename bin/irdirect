@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import ipaddress
+import json
 import os
 import random
 import re
@@ -52,6 +53,45 @@ MCI_RESOLVERS = [
     "217.218.127.127",
     "217.218.155.155",
 ]
+
+# Caching & PF batching thresholds
+AMNEZIA_CHECK_TTL = 60.0
+DNS_CACHE_TTL = 300.0
+DNS_CACHE_MAX_SIZE = 2048
+PF_REVOKE_BATCH_SIZE = 100
+
+_amnezia_cache: Tuple[float, Optional[bool]] = (0.0, None)
+
+
+def check_amnezia_active(verbose: bool = False, force: bool = False) -> bool:
+    """
+    Checks whether AmneziaVPN PF anchors are active via irdirect-helper status.
+    Caches the result for AMNEZIA_CHECK_TTL seconds to avoid spawning sudo per IP
+    when Amnezia PF is not active (e.g. AdGuard VPN, WireGuard, or bulk scans).
+    """
+    global _amnezia_cache
+    now = time.monotonic()
+    cached_at, cached_val = _amnezia_cache
+    if not force and cached_val is not None and (now - cached_at) < AMNEZIA_CHECK_TTL:
+        return cached_val
+
+    helper = find_helper()
+    cmd = ["sudo", "-n", helper, "status"]
+    active = False
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+        if res.returncode == 0:
+            active = "amnezia_active: yes" in res.stdout
+        else:
+            log_verbose(
+                f"Helper status check returned {res.returncode}: {res.stderr.strip()}",
+                verbose,
+            )
+    except Exception as e:
+        log_verbose(f"Helper status check exception: {type(e).__name__}: {e}", verbose)
+
+    _amnezia_cache = (now, active)
+    return active
 
 
 def log_verbose(msg: str, verbose: bool = False):
@@ -262,8 +302,33 @@ class DirectDNSResolver:
     def __init__(self, wan: WANInfo, verbose: bool = False):
         self.wan = wan
         self.verbose = verbose
-        self.cache: Dict[str, str] = {}
+        self.cache: Dict[str, Tuple[str, float]] = {}
         self.whitelisted_ips: Set[str] = set()
+
+    def _cache_get(self, domain: str) -> Optional[str]:
+        entry = self.cache.get(domain)
+        if entry is None:
+            return None
+        ip, expires_at = entry
+        if time.monotonic() >= expires_at:
+            self.cache.pop(domain, None)
+            return None
+        return ip
+
+    def _cache_set(self, domain: str, ip: str):
+        now = time.monotonic()
+        if len(self.cache) >= DNS_CACHE_MAX_SIZE and domain not in self.cache:
+            expired_keys = [k for k, (_, exp) in self.cache.items() if now >= exp]
+            for k in expired_keys:
+                self.cache.pop(k, None)
+            if len(self.cache) >= DNS_CACHE_MAX_SIZE:
+                drop_count = max(1, DNS_CACHE_MAX_SIZE // 4)
+                oldest_keys = sorted(
+                    self.cache.items(), key=lambda item: item[1][1]
+                )[:drop_count]
+                for k, _ in oldest_keys:
+                    self.cache.pop(k, None)
+        self.cache[domain] = (ip, now + DNS_CACHE_TTL)
 
     def build_query(self, domain: str) -> Tuple[int, bytes]:
         xid = random.randint(1, 65535)
@@ -367,7 +432,7 @@ class DirectDNSResolver:
             finally:
                 loop.remove_reader(sock.fileno())
         except Exception as e:
-            log_verbose(f"DNS UDP query to {server} failed: {e}", self.verbose)
+            log_verbose(f"DNS UDP query to {server} failed: {type(e).__name__}: {e}", self.verbose)
             return None
         finally:
             sock.close()
@@ -393,7 +458,7 @@ class DirectDNSResolver:
                 resp_data += chunk
             return self.parse_response(resp_data, xid)
         except Exception as e:
-            log_verbose(f"DNS TCP query to {server} failed: {e}", self.verbose)
+            log_verbose(f"DNS TCP query to {server} failed: {type(e).__name__}: {e}", self.verbose)
             return None
         finally:
             sock.close()
@@ -404,13 +469,15 @@ class DirectDNSResolver:
             ipaddress.IPv4Address(domain)
             if is_ip_forbidden(domain):
                 raise ValueError(f"Forbidden destination IP: {domain}")
-            self.ensure_whitelisted(domain)
+            await self.ensure_whitelisted_async(domain)
             return domain
         except ipaddress.AddressValueError:
             pass
 
-        if domain in self.cache:
-            return self.cache[domain]
+        cached_ip = self._cache_get(domain)
+        if cached_ip is not None:
+            await self.ensure_whitelisted_async(cached_ip)
+            return cached_ip
 
         xid, query = self.build_query(domain)
 
@@ -423,8 +490,8 @@ class DirectDNSResolver:
             if ips:
                 for ip in ips:
                     if not is_ip_forbidden(ip):
-                        self.cache[domain] = ip
-                        self.ensure_whitelisted(ip)
+                        self._cache_set(domain, ip)
+                        await self.ensure_whitelisted_async(ip)
                         log_verbose(f"Resolved {domain} -> {ip} (via {srv})", self.verbose)
                         return ip
 
@@ -435,47 +502,70 @@ class DirectDNSResolver:
             for item in addr_info:
                 ip = item[4][0]
                 if not is_ip_forbidden(ip):
-                    self.cache[domain] = ip
-                    self.ensure_whitelisted(ip)
+                    self._cache_set(domain, ip)
+                    await self.ensure_whitelisted_async(ip)
                     log_verbose(f"Resolved {domain} -> {ip} (via system DNS fallback)", self.verbose)
                     return ip
         except Exception as e:
-            log_verbose(f"System DNS fallback failed for {domain}: {e}", self.verbose)
+            log_verbose(f"System DNS fallback failed for {domain}: {type(e).__name__}: {e}", self.verbose)
 
         raise RuntimeError(f"Direct DNS resolution failed for {domain}")
 
-    def ensure_whitelisted(self, ip: str):
+    def ensure_whitelisted(self, ip: str) -> bool:
+        if not check_amnezia_active(verbose=self.verbose):
+            return False
         if ip not in self.whitelisted_ips:
-            self.whitelisted_ips.add(ip)
             run_helper("pf-allow-ips", ip, verbose=self.verbose)
+            self.whitelisted_ips.add(ip)
+        return True
+
+    async def ensure_whitelisted_async(self, ip: str) -> bool:
+        return await asyncio.to_thread(self.ensure_whitelisted, ip)
 
 
 class ConcurrencyTracker:
     """
-    Tracks running irdirect instances via /tmp/irdirect-state/
-    Revokes PF target IPs only when the last active instance exits.
+    Tracks running irdirect instances and their PF-whitelisted IPs via /tmp/irdirect-state/.
+    Revokes only IPs no longer referenced by any other live instance (with legacy fallback).
     """
 
     def __init__(self, pid: int):
         self.pid = pid
+        self.started_at = int(time.time())
         self.state_file = os.path.join(STATE_DIR, f"{pid}.state")
         self.all_added_ips: Set[str] = set()
 
+    def _write_state(self):
+        os.makedirs(STATE_DIR, mode=0o777, exist_ok=True)
+        try:
+            os.chmod(STATE_DIR, 0o777)
+        except OSError:
+            pass
+        payload = json.dumps(
+            {
+                "pid": self.pid,
+                "started_at": self.started_at,
+                "ips": sorted(self.all_added_ips),
+            }
+        )
+        tmp_path = f"{self.state_file}.tmp"
+        with open(tmp_path, "w") as f:
+            f.write(payload)
+        os.replace(tmp_path, self.state_file)
+
     def register(self):
         try:
-            os.makedirs(STATE_DIR, mode=0o777, exist_ok=True)
-            # Ensure permissions are open for other users/cron
-            try:
-                os.chmod(STATE_DIR, 0o777)
-            except OSError:
-                pass
-            with open(self.state_file, "w") as f:
-                f.write(f"{self.pid}\n{int(time.time())}\n")
+            self._write_state()
         except Exception as e:
             log_verbose(f"Concurrency tracker register error: {e}")
 
     def track_ip(self, ip: str):
-        self.all_added_ips.add(ip)
+        if ip not in self.all_added_ips:
+            self.all_added_ips.add(ip)
+            try:
+                self._write_state()
+            except Exception as e:
+                log_verbose(f"Concurrency tracker update error: {e}")
 
     def cleanup(self, helper_action_fn):
         try:
@@ -484,29 +574,68 @@ class ConcurrencyTracker:
         except Exception:
             pass
 
-        # Check if any other instances are still running
-        other_running = False
+        if not self.all_added_ips:
+            return
+
+        other_live_ips: Set[str] = set()
+        legacy_other_running = False
         try:
             if os.path.exists(STATE_DIR):
                 for fname in os.listdir(STATE_DIR):
-                    if fname.endswith(".state"):
+                    if not fname.endswith(".state"):
+                        continue
+                    fpath = os.path.join(STATE_DIR, fname)
+                    try:
+                        other_pid = int(fname[:-6])
+                    except ValueError:
                         try:
-                            other_pid = int(fname.split(".")[0])
-                            if other_pid != self.pid:
-                                os.kill(other_pid, 0)
-                                other_running = True
-                                break
-                        except (OSError, ValueError):
-                            # Stale state file
-                            try:
-                                os.remove(os.path.join(STATE_DIR, fname))
-                            except Exception:
-                                pass
+                            os.remove(fpath)
+                        except Exception:
+                            pass
+                        continue
+                    if other_pid == self.pid:
+                        continue
+                    try:
+                        os.kill(other_pid, 0)
+                    except ProcessLookupError:
+                        try:
+                            os.remove(fpath)
+                        except Exception:
+                            pass
+                        continue
+                    except PermissionError:
+                        # Process belongs to another user and is still alive
+                        pass
+                    except OSError:
+                        try:
+                            os.remove(fpath)
+                        except Exception:
+                            pass
+                        continue
+
+                    try:
+                        with open(fpath, "r") as f:
+                            raw = f.read()
+                        data = json.loads(raw)
+                        if isinstance(data, dict) and isinstance(data.get("ips"), list):
+                            other_live_ips.update(
+                                str(ip) for ip in data["ips"] if isinstance(ip, str)
+                            )
+                        else:
+                            legacy_other_running = True
+                    except Exception:
+                        # Legacy 2-line state file or unreadable file owned by live PID
+                        legacy_other_running = True
         except Exception:
             pass
 
-        if not other_running and self.all_added_ips:
-            helper_action_fn("pf-revoke-ips", *list(self.all_added_ips))
+        if legacy_other_running:
+            return
+
+        ips_to_revoke = sorted(self.all_added_ips - other_live_ips)
+        for idx in range(0, len(ips_to_revoke), PF_REVOKE_BATCH_SIZE):
+            chunk = ips_to_revoke[idx : idx + PF_REVOKE_BATCH_SIZE]
+            helper_action_fn("pf-revoke-ips", *chunk)
 
 
 class MultiplexedProxyServer:
@@ -569,6 +698,15 @@ class MultiplexedProxyServer:
             except Exception:
                 pass
 
+    @staticmethod
+    async def _read_exact(
+        reader: asyncio.StreamReader, n: int
+    ) -> Optional[bytes]:
+        try:
+            return await reader.readexactly(n)
+        except asyncio.IncompleteReadError:
+            return None
+
     async def pipe(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ):
@@ -576,17 +714,17 @@ class MultiplexedProxyServer:
             while True:
                 data = await reader.read(65536)
                 if not data:
+                    try:
+                        if writer.can_write_eof():
+                            writer.write_eof()
+                    except Exception:
+                        pass
                     break
                 writer.write(data)
                 await writer.drain()
                 self.last_activity = time.time()
         except Exception:
             pass
-        finally:
-            try:
-                writer.close()
-            except Exception:
-                pass
 
     async def handle_socks5(
         self,
@@ -594,12 +732,14 @@ class MultiplexedProxyServer:
         client_reader: asyncio.StreamReader,
         client_writer: asyncio.StreamWriter,
     ):
-        # Read NMETHODS
-        nmethods_b = await client_reader.read(1)
+        # Read NMETHODS and METHODS
+        nmethods_b = await self._read_exact(client_reader, 1)
         if not nmethods_b:
             return
         nmethods = nmethods_b[0]
-        methods = await client_reader.read(nmethods)
+        methods = await self._read_exact(client_reader, nmethods)
+        if methods is None:
+            return
         if 0x00 not in methods:
             client_writer.write(b"\x05\xFF")  # No acceptable methods
             await client_writer.drain()
@@ -609,10 +749,12 @@ class MultiplexedProxyServer:
         await client_writer.drain()
 
         # Read Request: VER, CMD, RSV, ATYP
-        req_header = await client_reader.read(4)
-        if len(req_header) < 4:
+        req_header = await self._read_exact(client_reader, 4)
+        if req_header is None:
             return
         ver, cmd, _, atyp = req_header
+        if ver != 0x05:
+            return
         if cmd != 1:  # CONNECT
             client_writer.write(b"\x05\x07\x00\x01\x00\x00\x00\x00\x00\x00")  # Command not supported
             await client_writer.drain()
@@ -620,14 +762,18 @@ class MultiplexedProxyServer:
 
         target_host = ""
         if atyp == 1:  # IPv4
-            ip_bytes = await client_reader.read(4)
+            ip_bytes = await self._read_exact(client_reader, 4)
+            if ip_bytes is None:
+                return
             target_host = socket.inet_ntoa(ip_bytes)
         elif atyp == 3:  # Domain
-            domain_len_b = await client_reader.read(1)
-            if not domain_len_b:
+            domain_len_b = await self._read_exact(client_reader, 1)
+            if domain_len_b is None:
                 return
             domain_len = domain_len_b[0]
-            domain_bytes = await client_reader.read(domain_len)
+            domain_bytes = await self._read_exact(client_reader, domain_len)
+            if domain_bytes is None:
+                return
             target_host = domain_bytes.decode("latin1")
         elif atyp == 4:  # IPv6 — strictly prohibited by reverse kill-switch
             log_verbose("SOCKS5 IPv6 requested — rejected by zero-leak policy", self.verbose)
@@ -639,8 +785,8 @@ class MultiplexedProxyServer:
             await client_writer.drain()
             return
 
-        port_bytes = await client_reader.read(2)
-        if len(port_bytes) < 2:
+        port_bytes = await self._read_exact(client_reader, 2)
+        if port_bytes is None:
             return
         target_port = struct.unpack("!H", port_bytes)[0]
 
@@ -648,7 +794,7 @@ class MultiplexedProxyServer:
         try:
             resolved_ip = await self.resolver.resolve(target_host)
         except Exception as e:
-            log_verbose(f"SOCKS5 DNS resolution failed for {target_host}: {e}", self.verbose)
+            log_verbose(f"SOCKS5 DNS resolution failed for {target_host}: {type(e).__name__}: {e}", self.verbose)
             client_writer.write(b"\x05\x04\x00\x01\x00\x00\x00\x00\x00\x00")  # Host unreachable
             await client_writer.drain()
             return
@@ -659,15 +805,33 @@ class MultiplexedProxyServer:
             await client_writer.drain()
             return
 
-        self.tracker.track_ip(resolved_ip)
+        if resolved_ip in self.resolver.whitelisted_ips:
+            self.tracker.track_ip(resolved_ip)
 
-        # Connect via bound socket
+        # Phase 1: connect via bound socket
         loop = asyncio.get_running_loop()
         out_sock = create_bound_socket(self.wan.ifindex, socket.SOCK_STREAM)
         try:
             await asyncio.wait_for(
                 loop.sock_connect(out_sock, (resolved_ip, target_port)), timeout=10.0
             )
+        except Exception as e:
+            log_verbose(
+                f"SOCKS5 outbound connection failed to {resolved_ip}:{target_port}: {type(e).__name__}: {e}",
+                self.verbose,
+            )
+            rep = b"\x04" if isinstance(e, (asyncio.TimeoutError, TimeoutError)) else b"\x05"
+            try:
+                client_writer.write(b"\x05" + rep + b"\x00\x01\x00\x00\x00\x00\x00\x00")
+                await client_writer.drain()
+            except Exception:
+                pass
+            out_sock.close()
+            return
+
+        # Phase 2: send success reply and relay bidirectionally
+        remote_writer: Optional[asyncio.StreamWriter] = None
+        try:
             bound_ip, bound_port = out_sock.getsockname()[:2]
             resp = (
                 b"\x05\x00\x00\x01"
@@ -678,18 +842,26 @@ class MultiplexedProxyServer:
             await client_writer.drain()
 
             remote_reader, remote_writer = await asyncio.open_connection(sock=out_sock)
+            out_sock = None
             await asyncio.gather(
                 self.pipe(client_reader, remote_writer),
                 self.pipe(remote_reader, client_writer),
+                return_exceptions=True,
             )
         except Exception as e:
-            log_verbose(f"SOCKS5 outbound connection failed to {resolved_ip}:{target_port}: {e}", self.verbose)
-            try:
-                client_writer.write(b"\x05\x05\x00\x01\x00\x00\x00\x00\x00\x00")  # Connection refused
-                await client_writer.drain()
-            except Exception:
-                pass
-            out_sock.close()
+            log_verbose(
+                f"SOCKS5 relay error for {resolved_ip}:{target_port}: {type(e).__name__}: {e}",
+                self.verbose,
+            )
+        finally:
+            if remote_writer is not None:
+                try:
+                    remote_writer.close()
+                    await remote_writer.wait_closed()
+                except Exception:
+                    pass
+            elif out_sock is not None:
+                out_sock.close()
 
     async def handle_http(
         self,
@@ -742,7 +914,8 @@ class MultiplexedProxyServer:
                 await client_writer.drain()
                 return
 
-            self.tracker.track_ip(resolved_ip)
+            if resolved_ip in self.resolver.whitelisted_ips:
+                self.tracker.track_ip(resolved_ip)
 
             loop = asyncio.get_running_loop()
             out_sock = create_bound_socket(self.wan.ifindex, socket.SOCK_STREAM)
@@ -750,21 +923,38 @@ class MultiplexedProxyServer:
                 await asyncio.wait_for(
                     loop.sock_connect(out_sock, (resolved_ip, port)), timeout=10.0
                 )
+            except Exception as e:
+                log_verbose(f"HTTP CONNECT outbound connection failed to {resolved_ip}:{port}: {type(e).__name__}: {e}", self.verbose)
+                client_writer.write(b"HTTP/1.1 504 Gateway Timeout\r\n\r\n")
+                await client_writer.drain()
+                out_sock.close()
+                return
+
+            remote_writer: Optional[asyncio.StreamWriter] = None
+            try:
                 client_writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 await client_writer.drain()
 
                 remote_reader, remote_writer = await asyncio.open_connection(
                     sock=out_sock
                 )
+                out_sock = None
                 await asyncio.gather(
                     self.pipe(client_reader, remote_writer),
                     self.pipe(remote_reader, client_writer),
+                    return_exceptions=True,
                 )
             except Exception as e:
-                log_verbose(f"HTTP CONNECT outbound connection failed to {resolved_ip}:{port}: {e}", self.verbose)
-                client_writer.write(b"HTTP/1.1 504 Gateway Timeout\r\n\r\n")
-                await client_writer.drain()
-                out_sock.close()
+                log_verbose(f"HTTP CONNECT relay error for {resolved_ip}:{port}: {type(e).__name__}: {e}", self.verbose)
+            finally:
+                if remote_writer is not None:
+                    try:
+                        remote_writer.close()
+                        await remote_writer.wait_closed()
+                    except Exception:
+                        pass
+                elif out_sock is not None:
+                    out_sock.close()
 
         else:
             # Plain HTTP forward proxy
@@ -827,7 +1017,8 @@ class MultiplexedProxyServer:
                 await client_writer.drain()
                 return
 
-            self.tracker.track_ip(resolved_ip)
+            if resolved_ip in self.resolver.whitelisted_ips:
+                self.tracker.track_ip(resolved_ip)
 
             loop = asyncio.get_running_loop()
             out_sock = create_bound_socket(self.wan.ifindex, socket.SOCK_STREAM)
@@ -835,9 +1026,19 @@ class MultiplexedProxyServer:
                 await asyncio.wait_for(
                     loop.sock_connect(out_sock, (resolved_ip, port)), timeout=10.0
                 )
+            except Exception as e:
+                log_verbose(f"HTTP Proxy connection failed to {resolved_ip}:{port}: {type(e).__name__}: {e}", self.verbose)
+                client_writer.write(b"HTTP/1.1 504 Gateway Timeout\r\n\r\n")
+                await client_writer.drain()
+                out_sock.close()
+                return
+
+            remote_writer: Optional[asyncio.StreamWriter] = None
+            try:
                 remote_reader, remote_writer = await asyncio.open_connection(
                     sock=out_sock
                 )
+                out_sock = None
 
                 # Send rewritten request line and cleaned headers
                 req_line = f"{method} {path} {protocol}\r\n".encode("latin1")
@@ -850,12 +1051,19 @@ class MultiplexedProxyServer:
                 await asyncio.gather(
                     self.pipe(client_reader, remote_writer),
                     self.pipe(remote_reader, client_writer),
+                    return_exceptions=True,
                 )
             except Exception as e:
-                log_verbose(f"HTTP Proxy connection failed to {resolved_ip}:{port}: {e}", self.verbose)
-                client_writer.write(b"HTTP/1.1 504 Gateway Timeout\r\n\r\n")
-                await client_writer.drain()
-                out_sock.close()
+                log_verbose(f"HTTP Proxy relay error for {resolved_ip}:{port}: {type(e).__name__}: {e}", self.verbose)
+            finally:
+                if remote_writer is not None:
+                    try:
+                        remote_writer.close()
+                        await remote_writer.wait_closed()
+                    except Exception:
+                        pass
+                elif out_sock is not None:
+                    out_sock.close()
 
     async def idle_checker(self):
         while True:
@@ -899,8 +1107,9 @@ def verify_preflight(wan: WANInfo, resolver: DirectDNSResolver, verbose: bool = 
             log_verbose("CRITICAL: Failed to ensure ifscope route via helper!", verbose)
             return False
 
-    # Unlock DNS in Amnezia PF
-    run_helper("pf-allow-dns", *wan.dns_servers, verbose=verbose)
+    # Unlock DNS in Amnezia PF only when Amnezia anchor is active
+    if check_amnezia_active(verbose=verbose, force=True):
+        run_helper("pf-allow-dns", *wan.dns_servers, verbose=verbose)
 
     # Fast egress check over bound socket
     try:

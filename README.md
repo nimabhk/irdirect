@@ -73,7 +73,13 @@ This repository includes the menu bar plugin [`swiftbar/irdirect.5s.sh`](swiftba
 > **Recommendation:** For daily browsing, **using the persistent local proxy (`127.0.0.1:58888`, e.g. via SwiftBar) inside a dedicated browser profile or proxy-switcher extension (FoxyProxy / ZeroOmega) is strongly recommended** over complex custom `.app` bundle packaging. It is simpler to maintain and keeps automatic browser updates working.
 
 - **Google Chrome:**
-  - *Recommended (Proxy-Only):* Point a dedicated Chrome profile or proxy extension at `127.0.0.1:58888`.
+  - *Recommended (Proxy-Only):* Point a dedicated Chrome profile or proxy extension at `127.0.0.1:58888`, or launch Chrome directly against the persistent proxy:
+    ```bash
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+      --proxy-server="http://127.0.0.1:58888" \
+      --user-data-dir="$HOME/Library/Application Support/Google/Chrome-irdirect" \
+      --no-first-run "https://torob.com"
+    ```
   - *Isolated Launcher (`irdirect-chrome`):* Starts an ephemeral proxy on a random port and opens an isolated profile (`~/Library/Application Support/Google/Chrome-irdirect`):
     ```bash
     irdirect-chrome https://torob.com
@@ -90,7 +96,7 @@ This repository includes the menu bar plugin [`swiftbar/irdirect.5s.sh`](swiftba
 ### Keeping Installed Files in Sync & Safety Notes
 
 - **Always re-run `sudo ./install.sh` after pulling updates.** Older pre-`a9587ee` installs of `/usr/local/libexec/irdirect-helper` injected global `route add -host` entries instead of keeping routing strictly scoped (`-ifscope`). With active split-route VPNs and watchdogs like Little Snitch, global host routes can override `1.1.1.1`/`128.0.0.1` and lock the firewall profile to `No VPN` — especially when SwiftBar keeps `127.0.0.1:58888` alive.
-- **Known caveat for bulk scanning / persistent AmneziaVPN PF tracking:** The current `bin/irdirect` uses a coarse multi-instance check in `/tmp/irdirect-state/` (skipping `pf-revoke-ips` whenever any other instance is alive) and invokes `sudo` per unique IP when resolving hosts. Avoid using the current build for bulk multi-thousand-IP scanning or probing VPN-detection IPs until per-IP refcounting and helper caching are implemented.
+- **High-concurrency & persistent-listener hardening:** `bin/irdirect` caches `amnezia_active` (eliminating per-IP `sudo` calls when Amnezia PF is inactive), performs per-IP refcounting in `/tmp/irdirect-state/<pid>.state` (so short-lived runs revoke their own PF entries even while SwiftBar runs), bounds the DNS cache (`300s` TTL / `2048` entries), and hardens SOCKS5h framing (`readexactly`) and graceful TCP half-close (`write_eof`). This makes it safe for bulk proxy health checks once installed with `sudo ./install.sh`.
 
 ### 🤖 AI Agent Integration & Unified Skill
 
@@ -205,7 +211,7 @@ irdirect -p 58888 --listen --idle-timeout 0     # پورت ثابت پیش‌ف�
 > **توصیه اصلی:** به‌جای کانفیگ‌های پیچیده‌تر یا ساخت یک پکیج `.app` جداگانه، **استفاده مستقیم از پراکسی ثابت `127.0.0.1:58888` (مثلاً با پلاگین SwiftBar) در یک پروفایل مستقل مرورگر یا افزونه‌های مدیریت پراکسی (FoxyProxy / ZeroOmega) پیشنهاد می‌شود** تا هم نگهداری ساده‌تر باشد و هم آپدیت خودکار مرورگر خراب نشود.
 
 - **Google Chrome:**
-  - *پیشنهادی (پراکسی):* تنظیم `127.0.0.1:58888` در پروفایل مجزا یا افزونه پراکسی.
+  - *پیشنهادی (پراکسی):* تنظیم `127.0.0.1:58888` در پروفایل مجزا، افزونه پراکسی، یا اجرای کروم با فلگ `--proxy-server="http://127.0.0.1:58888"`.
   - *اجرای ایزوله (`irdirect-chrome`):* باز کردن پنجره مستقل با پروفایل `~/Library/Application Support/Google/Chrome-irdirect` و پراکسی گذرا:
     ```bash
     irdirect-chrome https://torob.com
@@ -221,7 +227,7 @@ irdirect -p 58888 --listen --idle-timeout 0     # پورت ثابت پیش‌ف�
 ### همگام‌سازی فایل‌های نصب‌شده و نکات ایمنی
 
 - **حتماً پس از هر به‌روزرسانی ریپو، دستور `sudo ./install.sh` را دوباره اجرا کنید.** نسخه‌های قدیمی نصب‌شده `/usr/local/libexec/irdirect-helper` (پیش از کامیت `a9587ee`) مسیر سراسری `route add -host` تزریق می‌کردند که با VPNهای split-route و واچ‌داگ Little Snitch تداخل ایجاد می‌کند و ممکن است پروفایل فایروال را روی `No VPN` قفل کند (به‌ویژه وقتی SwiftBar روی پورت `58888` فعال است).
-- **محدودیت شناخته‌شده نسخه فعلی `bin/irdirect`:** مکانیزم cleanup فعلی در `/tmp/irdirect-state/` به‌صورت کلی (نه per-IP) عمل می‌کند و هنگام resolve هر IP جدید دستور `sudo` صدا می‌زند؛ بنابراین تا زمان پیاده‌سازی refcounting به‌تفکیک IP و کش `amnezia_active`، از این نسخه برای اسکن پرتعداد (هزاران IP) یا تست آی‌پی‌های تشخیص VPN مثل `1.1.1.1` استفاده نکنید.
+- **بهبودهای هم‌زمانی بالا و پایداری در `bin/irdirect`:** کش کردن وضعیت `amnezia_active` (حذف فراخوانی `sudo` به ازای هر IP وقتی Amnezia PF فعال نیست)، refcounting به‌تفکیک IP در `/tmp/irdirect-state/<pid>.state` (سازگار با اجرای دائمی SwiftBar)، سقف حافظه و TTL روی کش DNS (`300s` / `2048` رکورد)، و سخت‌سازی هندشیک SOCKS5h (`readexactly`) و half-close ایمن TCP (`write_eof`). پس از نصب با `sudo ./install.sh`، برای تست‌های پرتعداد پراکسی نیز ایمن است.
 
 ### 🤖 راهنمای یکپارچه‌سازی و اسکیل واحد برای ایجنت‌های هوش مصنوعی
 
