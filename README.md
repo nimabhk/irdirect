@@ -4,7 +4,7 @@
 > *دور زدن هوشمند و بدون اختلال VPN در مک برای اتصال مستقیم به اینترنت ایران*
 
 [![Platform](https://img.shields.io/badge/Platform-macOS%20(Apple%20Silicon%20%2F%20Intel)-black?logo=apple)](https://apple.com)
-[![License: CC BY-NC 4.0](https://img.shields.io/badge/License-CC%20BY--NC%204.0-lightgrey.svg)](LICENSE)
+[![License: PolyForm Noncommercial 1.0.0 AND HL3 (mil, sv)](https://img.shields.io/badge/License-PolyForm%20NC%201.0.0%20%2B%20HL3%20(mil--sv)-blue.svg)](LICENSE)
 [![Zero VPN Disruption](https://img.shields.io/badge/VPN-Zero%20Disruption-brightgreen)](#)
 
 ---
@@ -153,7 +153,7 @@ irdirect-novpn-proxy/
 ├── SKILL_REFERENCE.md        # Extended operational manual
 ├── install.sh                # System-wide installer
 ├── uninstall.sh              # System-wide uninstaller
-├── LICENSE                   # CC BY-NC 4.0
+├── LICENSE                   # PolyForm-Noncommercial-1.0.0 AND Hippocratic-3.0 (mil, sv)
 └── README.md                 # Single source of truth documentation
 ```
 
@@ -247,7 +247,11 @@ cp /usr/local/share/irdirect/SKILL.md ~/.zcode/skills/irdirect/SKILL.md
 
 ## License / لایسنس
 
-This project is licensed under the **Creative Commons Attribution-NonCommercial 4.0 International (CC BY-NC 4.0)**.  
-Free for personal, academic, and non-commercial use. Commercial usage requires prior written permission.
+Copyright (c) 2026 Nima Behkar (https://nimabehkar.ir)
 
-استفاده از این پروژه برای کلیه **مصارف شخصی، آموزشی و غیرتجاری** به صورت کاملاً آزاد و رایگان است.
+This project is licensed simultaneously under **both** **`PolyForm-Noncommercial-1.0.0`** **and** **`Hippocratic License 3.0`** (with the `mil` Military Activities and `sv` Mass Surveillance modules; `law` Law Enforcement module excluded). See [LICENSE](LICENSE) for the full terms.
+
+- **Free for:** noncommercial, personal, educational, and research uses that also comply with Hippocratic License 3.0 (`mil`, `sv`).
+- **Commercial use:** requires a separate written commercial license via [nimabehkar.ir](https://nimabehkar.ir).
+
+استفاده از این پروژه برای **مصارف شخصی، آموزشی و غیرتجاری** که همزمان مفاد **PolyForm Noncommercial 1.0.0** و **Hippocratic License 3.0** (ماژول‌های نظامی و نظارت گسترده) را رعایت کنند رایگان است. هرگونه استفاده تجاری نیازمند دریافت لایسنس کتبی جداگانه از طریق [nimabehkar.ir](https://nimabehkar.ir) است.
