@@ -27,16 +27,33 @@ amnezia_active() {
     pfctl -a "amn/110.allowNets" -t allownets -T show >/dev/null 2>&1
 }
 
+has_scoped_default() {
+    local ifname="$1"
+    local def_out half1_out half2_out
+
+    def_out="$(route -n get -ifscope "$ifname" default 2>/dev/null || true)"
+    [[ "$def_out" == *"interface: ${ifname}"* && "$def_out" == *"IFSCOPE"* ]] || return 1
+
+    half1_out="$(route -n get -ifscope "$ifname" 1.1.1.1 2>/dev/null || true)"
+    [[ "$half1_out" == *"interface: ${ifname}"* && "$half1_out" == *"flags:"* ]] || return 1
+
+    half2_out="$(route -n get -ifscope "$ifname" 192.0.2.1 2>/dev/null || true)"
+    [[ "$half2_out" == *"interface: ${ifname}"* && "$half2_out" == *"flags:"* ]] || return 1
+
+    return 0
+}
+
 case "$ACTION" in
     ensure-route)
         IFNAME="${1:-}"
         GW="${2:-}"
         validate_ifname "$IFNAME"
         validate_ip "$GW"
-        # Only ensure that a scoped default route exists for this physical interface.
+        # Only ensure that an IFSCOPE default route exists for this physical interface.
         # NEVER add global /1 or host routes, as that interferes with system VPN routing daemons.
-        if ! route -n get -ifscope "$IFNAME" default 2>/dev/null | grep -q "flags:"; then
-            route add -ifscope "$IFNAME" default "$GW" >/dev/null 2>&1 || true
+        if ! has_scoped_default "$IFNAME"; then
+            route add -ifscope "$IFNAME" default "$GW" >/dev/null 2>&1 || \
+            route add -net default "$GW" -ifscope "$IFNAME" >/dev/null 2>&1 || true
         fi
         ;;
 

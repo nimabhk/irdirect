@@ -57,6 +57,9 @@ do_start() {
         return 1
     fi
 
+    if [[ -s "$LOG_FILE" ]]; then
+        mv -f "$LOG_FILE" "${LOG_FILE}.prev" 2>/dev/null || true
+    fi
     : > "$LOG_FILE"
     /usr/bin/nohup "$IRDIRECT_BIN" --listen -p "$PORT" --idle-timeout 0 >> "$LOG_FILE" 2>&1 < /dev/null &
     local new_pid=$!

@@ -14,7 +14,7 @@ description: macOS kernel-scoped VPN bypass and direct Iranian ISP routing (`ird
 3. **IPv4 only:** Do not force IPv6 (`-6`) in wrapped commands.
 4. **Helper Sync & Route Safety:**
    - Always ensure `/usr/local/bin/irdirect` and `/usr/local/libexec/irdirect-helper` are synchronized with the latest repo (`sudo ./install.sh`). Legacy pre-`a9587ee` installs injected global `route add -host` entries that override VPN split routes and can trigger Little Snitch `No VPN` lockouts (especially when SwiftBar keeps `127.0.0.1:58888` running).
-   - Modern `bin/irdirect` caches `amnezia_active` (zero per-IP `sudo` overhead when Amnezia PF is inactive, safe for high-concurrency/bulk proxy checks), uses per-IP refcounting in `/tmp/irdirect-state/<pid>.state` (safe alongside the persistent SwiftBar listener), caps DNS cache with TTL (`300s` / `2048` entries), and hardens SOCKS5h framing and TCP half-close handling.
+   - Modern `irdirect-helper` and `bin/irdirect` enforce strict `IFSCOPE` default-route verification across both `0/1` and `128.0/1` split-default VPNs (AmneziaWG / WireGuard / OpenVPN) without mutating global routes, dynamically resync AmneziaVPN PF tables (`pf-allow-dns` + clearing stale `whitelisted_ips` on late connect/reconnect, recording IPs only on helper success) with single-retry `ENETUNREACH` recovery, cache `amnezia_active` (zero per-IP `sudo` overhead when Amnezia PF is inactive), use per-IP refcounting in `/tmp/irdirect-state/<pid>.state` (safe alongside the persistent SwiftBar listener), cap DNS cache with TTL (`300s` / `2048` entries), and harden SOCKS5h framing and TCP half-close handling.
 
 ## Usage Modes
 

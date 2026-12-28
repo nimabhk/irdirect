@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import errno
 import ipaddress
 import json
 import os
@@ -19,6 +20,7 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
 from typing import Optional, Set, Tuple, List, Dict
 
@@ -60,20 +62,24 @@ DNS_CACHE_TTL = 300.0
 DNS_CACHE_MAX_SIZE = 2048
 PF_REVOKE_BATCH_SIZE = 100
 
+_amnezia_lock = threading.Lock()
 _amnezia_cache: Tuple[float, Optional[bool]] = (0.0, None)
+_amnezia_generation = 0
 
 
-def check_amnezia_active(verbose: bool = False, force: bool = False) -> bool:
+def get_amnezia_state(verbose: bool = False, force: bool = False) -> Tuple[bool, int]:
     """
     Checks whether AmneziaVPN PF anchors are active via irdirect-helper status.
     Caches the result for AMNEZIA_CHECK_TTL seconds to avoid spawning sudo per IP
     when Amnezia PF is not active (e.g. AdGuard VPN, WireGuard, or bulk scans).
+    Increments a generation counter whenever Amnezia transitions into the active state.
     """
-    global _amnezia_cache
+    global _amnezia_cache, _amnezia_generation
     now = time.monotonic()
-    cached_at, cached_val = _amnezia_cache
-    if not force and cached_val is not None and (now - cached_at) < AMNEZIA_CHECK_TTL:
-        return cached_val
+    with _amnezia_lock:
+        cached_at, cached_val = _amnezia_cache
+        if not force and cached_val is not None and (now - cached_at) < AMNEZIA_CHECK_TTL:
+            return cached_val, _amnezia_generation
 
     helper = find_helper()
     cmd = ["sudo", "-n", helper, "status"]
@@ -90,7 +96,16 @@ def check_amnezia_active(verbose: bool = False, force: bool = False) -> bool:
     except Exception as e:
         log_verbose(f"Helper status check exception: {type(e).__name__}: {e}", verbose)
 
-    _amnezia_cache = (now, active)
+    with _amnezia_lock:
+        prev_val = _amnezia_cache[1]
+        if active and prev_val is not True:
+            _amnezia_generation += 1
+        _amnezia_cache = (now, active)
+        return active, _amnezia_generation
+
+
+def check_amnezia_active(verbose: bool = False, force: bool = False) -> bool:
+    active, _ = get_amnezia_state(verbose=verbose, force=force)
     return active
 
 
@@ -304,6 +319,9 @@ class DirectDNSResolver:
         self.verbose = verbose
         self.cache: Dict[str, Tuple[str, float]] = {}
         self.whitelisted_ips: Set[str] = set()
+        self._pf_lock = threading.Lock()
+        self._synced_amnezia_gen = -1
+        self._last_route_recover = 0.0
 
     def _cache_get(self, domain: str) -> Optional[str]:
         entry = self.cache.get(domain)
@@ -464,6 +482,8 @@ class DirectDNSResolver:
             sock.close()
 
     async def resolve(self, domain: str) -> str:
+        await self.sync_amnezia_if_needed_async()
+
         # Check if already an IPv4 address
         try:
             ipaddress.IPv4Address(domain)
@@ -511,12 +531,54 @@ class DirectDNSResolver:
 
         raise RuntimeError(f"Direct DNS resolution failed for {domain}")
 
-    def ensure_whitelisted(self, ip: str) -> bool:
-        if not check_amnezia_active(verbose=self.verbose):
+    def sync_amnezia_if_needed(self, force: bool = False) -> bool:
+        active, gen = get_amnezia_state(verbose=self.verbose, force=force)
+        if not active:
             return False
-        if ip not in self.whitelisted_ips:
-            run_helper("pf-allow-ips", ip, verbose=self.verbose)
-            self.whitelisted_ips.add(ip)
+        with self._pf_lock:
+            if gen != self._synced_amnezia_gen:
+                self.whitelisted_ips.clear()
+                run_helper("pf-allow-dns", *self.wan.dns_servers, verbose=self.verbose)
+                if not check_scoped_route(self.wan.ifname):
+                    run_helper(
+                        "ensure-route",
+                        self.wan.ifname,
+                        self.wan.gateway,
+                        verbose=self.verbose,
+                    )
+                self._synced_amnezia_gen = gen
+        return True
+
+    async def sync_amnezia_if_needed_async(self, force: bool = False) -> bool:
+        return await asyncio.to_thread(self.sync_amnezia_if_needed, force)
+
+    def recover_route(self) -> bool:
+        now = time.monotonic()
+        with self._pf_lock:
+            if (now - self._last_route_recover) < 15.0:
+                return check_scoped_route(self.wan.ifname)
+            self._last_route_recover = now
+            if not check_scoped_route(self.wan.ifname):
+                run_helper(
+                    "ensure-route",
+                    self.wan.ifname,
+                    self.wan.gateway,
+                    verbose=self.verbose,
+                )
+            return check_scoped_route(self.wan.ifname)
+
+    async def recover_route_async(self) -> bool:
+        return await asyncio.to_thread(self.recover_route)
+
+    def ensure_whitelisted(self, ip: str) -> bool:
+        if not self.sync_amnezia_if_needed():
+            return False
+        with self._pf_lock:
+            if ip not in self.whitelisted_ips:
+                if run_helper("pf-allow-ips", ip, verbose=self.verbose):
+                    self.whitelisted_ips.add(ip)
+                else:
+                    return False
         return True
 
     async def ensure_whitelisted_async(self, ip: str) -> bool:
@@ -707,6 +769,29 @@ class MultiplexedProxyServer:
         except asyncio.IncompleteReadError:
             return None
 
+    async def _connect_bound_socket(
+        self, resolved_ip: str, port: int, timeout: float = 10.0
+    ) -> socket.socket:
+        loop = asyncio.get_running_loop()
+        for attempt in range(2):
+            out_sock = create_bound_socket(self.wan.ifindex, socket.SOCK_STREAM)
+            try:
+                await asyncio.wait_for(
+                    loop.sock_connect(out_sock, (resolved_ip, port)), timeout=timeout
+                )
+                return out_sock
+            except OSError as e:
+                out_sock.close()
+                if attempt == 0 and e.errno == errno.ENETUNREACH:
+                    recovered = await self.resolver.recover_route_async()
+                    if recovered:
+                        continue
+                raise
+            except Exception:
+                out_sock.close()
+                raise
+        raise OSError(errno.ENETUNREACH, "Network is unreachable")
+
     async def pipe(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ):
@@ -809,11 +894,9 @@ class MultiplexedProxyServer:
             self.tracker.track_ip(resolved_ip)
 
         # Phase 1: connect via bound socket
-        loop = asyncio.get_running_loop()
-        out_sock = create_bound_socket(self.wan.ifindex, socket.SOCK_STREAM)
         try:
-            await asyncio.wait_for(
-                loop.sock_connect(out_sock, (resolved_ip, target_port)), timeout=10.0
+            out_sock = await self._connect_bound_socket(
+                resolved_ip, target_port, timeout=10.0
             )
         except Exception as e:
             log_verbose(
@@ -826,7 +909,6 @@ class MultiplexedProxyServer:
                 await client_writer.drain()
             except Exception:
                 pass
-            out_sock.close()
             return
 
         # Phase 2: send success reply and relay bidirectionally
@@ -917,17 +999,14 @@ class MultiplexedProxyServer:
             if resolved_ip in self.resolver.whitelisted_ips:
                 self.tracker.track_ip(resolved_ip)
 
-            loop = asyncio.get_running_loop()
-            out_sock = create_bound_socket(self.wan.ifindex, socket.SOCK_STREAM)
             try:
-                await asyncio.wait_for(
-                    loop.sock_connect(out_sock, (resolved_ip, port)), timeout=10.0
+                out_sock = await self._connect_bound_socket(
+                    resolved_ip, port, timeout=10.0
                 )
             except Exception as e:
                 log_verbose(f"HTTP CONNECT outbound connection failed to {resolved_ip}:{port}: {type(e).__name__}: {e}", self.verbose)
                 client_writer.write(b"HTTP/1.1 504 Gateway Timeout\r\n\r\n")
                 await client_writer.drain()
-                out_sock.close()
                 return
 
             remote_writer: Optional[asyncio.StreamWriter] = None
@@ -1020,17 +1099,14 @@ class MultiplexedProxyServer:
             if resolved_ip in self.resolver.whitelisted_ips:
                 self.tracker.track_ip(resolved_ip)
 
-            loop = asyncio.get_running_loop()
-            out_sock = create_bound_socket(self.wan.ifindex, socket.SOCK_STREAM)
             try:
-                await asyncio.wait_for(
-                    loop.sock_connect(out_sock, (resolved_ip, port)), timeout=10.0
+                out_sock = await self._connect_bound_socket(
+                    resolved_ip, port, timeout=10.0
                 )
             except Exception as e:
                 log_verbose(f"HTTP Proxy connection failed to {resolved_ip}:{port}: {type(e).__name__}: {e}", self.verbose)
                 client_writer.write(b"HTTP/1.1 504 Gateway Timeout\r\n\r\n")
                 await client_writer.drain()
-                out_sock.close()
                 return
 
             remote_writer: Optional[asyncio.StreamWriter] = None
@@ -1083,15 +1159,32 @@ class MultiplexedProxyServer:
 
 
 def check_scoped_route(ifname: str) -> bool:
-    for target in ("1.1.1.1", "default"):
+    def_res = subprocess.run(
+        ["route", "-n", "get", "-ifscope", ifname, "default"],
+        capture_output=True,
+        text=True,
+    )
+    if (
+        def_res.returncode != 0
+        or f"interface: {ifname}" not in def_res.stdout
+        or "IFSCOPE" not in def_res.stdout
+    ):
+        return False
+
+    # Verify both 0/1 and 128.0/1 split-default halves resolve on this interface
+    for target in ("1.1.1.1", "192.0.2.1"):
         res = subprocess.run(
             ["route", "-n", "get", "-ifscope", ifname, target],
             capture_output=True,
             text=True,
         )
-        if res.returncode == 0 and "flags:" in res.stdout:
-            return True
-    return False
+        if (
+            res.returncode != 0
+            or f"interface: {ifname}" not in res.stdout
+            or "flags:" not in res.stdout
+        ):
+            return False
+    return True
 
 
 def verify_preflight(wan: WANInfo, resolver: DirectDNSResolver, verbose: bool = False) -> bool:
@@ -1190,6 +1283,8 @@ def run_doctor(forced_if: Optional[str] = None):
 
     # 5. Direct DNS Resolution Check
     print("\n[5] Checking Isolated Direct DNS Engine (RFC 1035)...")
+    if check_amnezia_active(verbose=True, force=True):
+        run_helper("pf-allow-dns", *wan.dns_servers, verbose=True)
     resolver = DirectDNSResolver(wan, verbose=True)
     test_domains = ["varzesh3.com", "bmi.ir"]
     for domain in test_domains:

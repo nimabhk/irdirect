@@ -45,8 +45,13 @@ ln -sf "$(pwd)/swiftbar/irdirect.5s.sh" ~/Documents/SwiftbarPlugins/irdirect.5s.
   - **Turn On / Turn Off / Restart**
   - **Run Doctor (`--doctor`)** in Terminal
   - One-click clipboard copy for `127.0.0.1:58888`, `http://127.0.0.1:58888`, and `socks5h://127.0.0.1:58888`
-  - **View Log** (`~/.cache/irdirect/irdirect.log`)
+  - **View Log** (`~/.cache/irdirect/irdirect.log`; previous non-empty log is rotated to `irdirect.log.prev` on restart)
   - Optional **Open NeatDM** shortcut (for NeatDownloadManager users)
+
+## Important Safety & Firewall Notes
+
+- **Install `SwiftBar.app` in `/Applications/`:** Avoid running SwiftBar from `~/Downloads` or macOS AppTranslocation paths so its bundle location stays stable.
+- **Little Snitch rule attribution:** When SwiftBar runs the persistent proxy, Little Snitch attributes outbound connections to `SwiftBar via Python` (using the Python interpreter resolved by `/usr/local/bin/irdirect`). If you enforce VPN-only kill-switch rules for sanctioned/AI domains, add `Priority: High` `Deny` rules in `All Profiles` for those domains on `SwiftBar via Python` before granting `Allow` `Any connection` in `All Profiles`.
 
 ## Important Safety Prerequisite
 
@@ -69,5 +74,10 @@ Older pre-`a9587ee` installs of `/usr/local/libexec/irdirect-helper` injected gl
 - نصب با Homebrew: `brew install --cask swiftbar`
 
 سپس فایل `swiftbar/irdirect.5s.sh` را در پوشه پلاگین‌های SwiftBar (مثلاً `~/Documents/SwiftbarPlugins/irdirect.5s.sh`) کپی یا سیم‌لینک کرده و دسترسی اجرایی (`chmod +x`) بدهید. این پلاگین پراکسی ثابت `127.0.0.1:58888` (پشتیبانی هم‌زمان از `HTTP/HTTPS` و `SOCKS5h`) را مدیریت می‌کند و در هر اجرای SwiftBar یک‌بار به‌صورت خودکار آن را بالا می‌آورد.
+
+**نکات تکمیلی:**
+- پیش از راه‌اندازی مجدد، فایل لاگ قبلی در `~/.cache/irdirect/irdirect.log.prev` نگه داشته می‌شود تا خطای اجرای قبل از بین نرود.
+- بهتر است برنامه `SwiftBar.app` را در `/Applications/` قرار دهید تا macOS آن را از مسیر موقت `AppTranslocation` اجرا نکند.
+- در **Little Snitch**، ترافیک خروجی پروکسی اجراشده توسط SwiftBar با نام `SwiftBar via Python` ثبت می‌شود. اگر قوانین ممنوعیت دامنه‌های تحریمی/AI با آی‌پی ایران دارید، ابتدا روی این پروسه قوانین `Priority: High` و `Deny` در `All Profiles` را برای آن دامنه‌ها ثبت کنید و سپس مجوز عمومی `Allow` (`Any connection`) را در `All Profiles` بدهید.
 
 **پیش‌نیاز ایمنی مهم:** پیش از استفاده دائمی هم‌زمان با VPN و Little Snitch، حتماً یک بار `sudo ./install.sh` را از آخرین نسخه همین ریپو اجرا کنید تا `/usr/local/libexec/irdirect-helper` فاقد تزریق مسیر سراسری (`route add -host`) باشد.
